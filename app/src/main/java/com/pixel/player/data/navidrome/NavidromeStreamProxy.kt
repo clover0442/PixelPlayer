@@ -14,11 +14,14 @@ import com.pixel.player.data.network.navidrome.OpenSubsonicExtension
 import com.pixel.player.data.stream.CloudStreamProxy
 import com.pixel.player.data.stream.CloudStreamSecurity
 import com.pixel.player.data.stream.StreamLength
+import com.pixel.player.data.stream.cache.CloudStreamCache
+import com.pixel.player.data.stream.cache.LiveStreamHeaders
 import io.ktor.http.ContentType
 import kotlinx.coroutines.CancellationException
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Response
+import okio.BufferedSource
 import timber.log.Timber
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
@@ -44,11 +47,20 @@ data class NavidromeStreamKey(val accountId: String, val songId: String)
  * before that byte when it doesn't (see [TranscodedStreamMode]).
  */
 @Singleton
-class NavidromeStreamProxy @Inject constructor(
+class NavidromeStreamProxy internal constructor(
     private val accounts: dagger.Lazy<NavidromeAccounts>,
     private val profileSelector: NavidromeStreamProfileSelector,
-    okHttpClient: OkHttpClient
-) : CloudStreamProxy<NavidromeStreamKey>(okHttpClient) {
+    okHttpClient: OkHttpClient,
+    private val streamCacheProvider: (() -> CloudStreamCache?)? = null,
+) : CloudStreamProxy<NavidromeStreamKey>(okHttpClient, streamCacheProvider) {
+
+    @Inject
+    constructor(
+        accounts: dagger.Lazy<NavidromeAccounts>,
+        profileSelector: NavidromeStreamProfileSelector,
+        okHttpClient: OkHttpClient,
+        streamCache: dagger.Lazy<CloudStreamCache>,
+    ) : this(accounts, profileSelector, okHttpClient, streamCache::get)
 
     override val allowedHostSuffixes: Set<String> = emptySet()
 
@@ -236,30 +248,85 @@ class NavidromeStreamProxy @Inject constructor(
 
     private fun forgetGivenUpStreams() = synchronized(givenUpStreams) { givenUpStreams.clear() }
 
-    override fun lengthOf(id: NavidromeStreamKey, plan: StreamPlan.Upstream, upstream: Response): StreamLength {
+    override fun canonicalSourceUri(id: NavidromeStreamKey): String =
+        NavidromeSongUri.build(id.accountId, id.songId)
+
+    override fun cacheVariantOf(plan: StreamPlan.Upstream): String? {
         val navidromePlan = plan as NavidromeStreamPlan
-        val session = navidromePlan.session
-        val mode = session.mode ?: decideTranscodedStreamMode(
-            profile = session.profile,
-            canRestart = session.offsetSupported,
+        // A mid-song transcode restart begins at timeOffset > 0 rather than byte 0 of the full track.
+        if (navidromePlan.restart != null) return null
+        return navidromePlan.session.profile.cacheKey
+    }
+
+    override fun shouldServeCachedRange(
+        id: NavidromeStreamKey,
+        plan: StreamPlan.Upstream,
+        range: CloudStreamSecurity.RangeHeaderValidation,
+    ): Boolean {
+        val navidromePlan = plan as NavidromeStreamPlan
+        // Mid-song seeks on an active transcoded session must continue using planTranscode restarts
+        // so Ogg 2x headroom offsets stay consistent with the session's SeekMap.
+        return navidromePlan.restart == null
+    }
+
+    override fun lengthOf(id: NavidromeStreamKey, plan: StreamPlan.Upstream, upstream: Response): StreamLength =
+        resolveLength(
+            plan = plan as NavidromeStreamPlan,
             upstreamStatus = upstream.code,
             acceptRanges = upstream.header("Accept-Ranges"),
             contentType = upstream.header("Content-Type"),
             contentDurationSeconds = upstream.header("X-Content-Duration")?.toDoubleOrNull(),
+            passThroughLength = { StreamLength.of(upstream) },
+            measureBitRate = { container -> StreamBitRate.measure(container, upstream.body.source().peek()) },
+        )
+
+    override fun lengthOfLive(
+        id: NavidromeStreamKey,
+        plan: StreamPlan.Upstream,
+        headers: LiveStreamHeaders,
+        peekSource: () -> BufferedSource,
+    ): StreamLength =
+        resolveLength(
+            plan = plan as NavidromeStreamPlan,
+            upstreamStatus = headers.statusCode,
+            acceptRanges = headers.acceptRanges,
+            contentType = headers.contentType,
+            contentDurationSeconds = headers.contentDurationSeconds,
+            passThroughLength = { headers.streamLength },
+            measureBitRate = { container -> peekSource().use { source -> StreamBitRate.measure(container, source) } },
+        )
+
+    private fun resolveLength(
+        plan: NavidromeStreamPlan,
+        upstreamStatus: Int,
+        acceptRanges: String?,
+        contentType: String?,
+        contentDurationSeconds: Double?,
+        passThroughLength: () -> StreamLength,
+        measureBitRate: (com.pixel.player.data.navidrome.playback.TranscodedStreamContainer) -> StreamBitRate?,
+    ): StreamLength {
+        val session = plan.session
+        val mode = session.mode ?: decideTranscodedStreamMode(
+            profile = session.profile,
+            canRestart = session.offsetSupported,
+            upstreamStatus = upstreamStatus,
+            acceptRanges = acceptRanges,
+            contentType = contentType,
+            contentDurationSeconds = contentDurationSeconds,
             songDurationMs = session.songDurationMs,
-            measureBitRate = { container -> StreamBitRate.measure(container, upstream.body.source().peek()) }
+            measureBitRate = measureBitRate,
         ).also { session.mode = it }
         return when (mode) {
-            TranscodedStreamMode.PassThrough -> StreamLength.of(upstream)
+            TranscodedStreamMode.PassThrough -> passThroughLength()
             TranscodedStreamMode.Unsized -> StreamLength.Unknown
-            is TranscodedStreamMode.Seekable -> if (navidromePlan.start < 0) {
+            is TranscodedStreamMode.Seekable -> if (plan.start < 0) {
                 StreamLength.Unknown
             } else {
                 mode.answer(
-                    start = navidromePlan.start,
-                    endInclusive = navidromePlan.endInclusive,
-                    restart = navidromePlan.restart,
-                    cursor = navidromePlan.cursor
+                    start = plan.start,
+                    endInclusive = plan.endInclusive,
+                    restart = plan.restart,
+                    cursor = plan.cursor,
                 ) ?: StreamLength.Unknown
             }
         }
@@ -331,6 +398,7 @@ class NavidromeStreamProxy @Inject constructor(
         removeCachedUrls { key -> key is StreamUrlKey && key.song.accountId == accountId }
         sessions.keys.removeIf { it.accountId == accountId }
         forgetGivenUpStreams()
+        streamCacheProvider?.invoke()?.invalidateNavidromeAccount(accountId)
     }
 
     /**

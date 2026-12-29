@@ -1093,6 +1093,20 @@ object SettingsRegistry {
                 parentId = "playback_replaygain"
             ),
             SettingSpec(
+                id = "playback_stream_cache",
+                itemKey = "item_playback_stream_cache",
+                titleRes = R.string.stream_cache_section_title,
+                subtitleRes = R.string.stream_cache_enable_subtitle,
+                category = SettingsCategory.PLAYBACK,
+                subscreenRoute = Screen.SettingsCategory.createRoute("playback"),
+                type = SettingType.NAVIGABLE_CARD,
+                keywordsStatic = listOf(
+                    "cache", "stream cache", "streaming cache", "pre-cache", "precache", "prefetch",
+                    "buffer", "commute", "offline", "wi-fi", "wifi", "mobile data", "cellular",
+                    "navidrome", "jellyfin", "clear cache", "cache size"
+                )
+            ),
+            SettingSpec(
                 id = "playback_long_audio_resume",
                 itemKey = "item_playback_long_audio_resume",
                 titleRes = R.string.long_audio_resume_title,

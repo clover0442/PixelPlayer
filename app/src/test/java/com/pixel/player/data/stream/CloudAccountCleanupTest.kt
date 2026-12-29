@@ -6,6 +6,7 @@ import com.pixel.player.data.model.PlaybackQueueSnapshot
 import com.pixel.player.data.navidrome.NavidromeSongUri
 import com.pixel.player.data.offline.CloudOfflineRepository
 import com.pixel.player.data.preferences.UserPreferencesRepository
+import com.pixel.player.data.stream.cache.CloudStreamCache
 import io.mockk.coEvery
 import io.mockk.mockk
 import java.io.IOException
@@ -33,6 +34,7 @@ class CloudAccountCleanupTest {
     )
     private var savedQueue: PlaybackQueueSnapshot? = fullQueue
     private var downloads = allSongs
+    private var cachedStreams = allSongs
 
     private val preferences = mockk<UserPreferencesRepository> {
         coEvery { updatePlaybackQueueSnapshot(any()) } coAnswers {
@@ -46,12 +48,19 @@ class CloudAccountCleanupTest {
             downloads = downloads.filterNot(matches)
         }
     }
-    private val cleanup = CloudAccountCleanup({ offline }, preferences)
+    private val streamCache = mockk<CloudStreamCache> {
+        coEvery { removeAll(any()) } coAnswers {
+            val matches = firstArg<(String) -> Boolean>()
+            cachedStreams = cachedStreams.filterNot(matches)
+            0
+        }
+    }
+    private val cleanup = CloudAccountCleanup({ offline }, preferences, { streamCache })
 
     private val queuedUris: List<String> get() = savedQueue?.items.orEmpty().map { it.uri }
 
     @Test
-    fun `removing an account clears its queue entries and downloads only`() = runTest {
+    fun `removing an account clears its queue entries, downloads, and cached streams only`() = runTest {
         mapOf(
             CloudAccountRef.Navidrome(removedAccount, ownsLegacyUris = false) to listOf(removedSong),
             CloudAccountRef.Navidrome(removedAccount, ownsLegacyUris = true) to listOf(removedSong, legacySong),
@@ -59,11 +68,13 @@ class CloudAccountCleanupTest {
         ).forEach { (account, removed) ->
             savedQueue = fullQueue
             downloads = allSongs
+            cachedStreams = allSongs
 
             cleanup.onAccountRemoved(account)
 
             assertThat(queuedUris).isEqualTo(allSongs - removed.toSet())
             assertThat(downloads).isEqualTo(allSongs - removed.toSet())
+            assertThat(cachedStreams).isEqualTo(allSongs - removed.toSet())
         }
     }
 

@@ -2,6 +2,11 @@ package com.pixel.player.data.stream
 
 import android.net.Uri
 import androidx.annotation.VisibleForTesting
+import com.pixel.player.data.stream.cache.CachedStreamFile
+import com.pixel.player.data.stream.cache.CloudStreamCache
+import com.pixel.player.data.stream.cache.LiveStreamCacheDownload
+import com.pixel.player.data.stream.cache.LiveStreamHeaders
+import com.pixel.player.data.stream.cache.LiveStreamStart
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
@@ -38,8 +43,12 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import okio.BufferedSource
+import okio.buffer
+import okio.source
 import timber.log.Timber
 import java.io.ByteArrayInputStream
+import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.SequenceInputStream
@@ -59,7 +68,8 @@ import java.util.concurrent.TimeUnit
  * @param K The service-specific song identifier type.
  */
 abstract class CloudStreamProxy<K : Any>(
-    private val okHttpClient: OkHttpClient
+    private val okHttpClient: OkHttpClient,
+    private val streamCacheProvider: (() -> CloudStreamCache?)? = null,
 ) {
 
     protected abstract val allowedHostSuffixes: Set<String>
@@ -114,6 +124,13 @@ abstract class CloudStreamProxy<K : Any>(
         const val STREAM_READ_TIMEOUT_SECONDS = 15L
         const val COPY_BUFFER_BYTES = 64 * 1024
         const val MAX_URL_CACHE_ENTRIES = 256
+
+        /**
+         * Maximum distance past an in-flight download's current position that a range request will
+         * wait to attach to it, so tail probes (e.g. M4A moov atoms) go straight upstream while
+         * post-header reopens seamlessly join the running download.
+         */
+        const val MAX_INFLIGHT_JOIN_AHEAD_BYTES = 512L * 1024L
 
         /** Waits before asking for the rest of a transcode whose connection broke. */
         val RECONNECT_DELAYS_MS = longArrayOf(0, 1_000, 2_000, 4_000, 8_000)
@@ -319,6 +336,27 @@ abstract class CloudStreamProxy<K : Any>(
     protected open fun lengthOf(id: K, plan: StreamPlan.Upstream, upstream: Response): StreamLength =
         StreamLength.of(upstream)
 
+    /** Canonical URI (`navidrome://...` or `jellyfin://...`) used to key [id] in [CloudStreamCache]. */
+    protected open fun canonicalSourceUri(id: K): String? = null
+
+    /** Quality variant for caching [plan], or null when [plan] must not be cached (e.g. a mid-song transcode restart). */
+    protected open fun cacheVariantOf(plan: StreamPlan.Upstream): String? = null
+
+    /** Whether [range] for [plan] may be answered from a cached or in-flight full-track download. */
+    protected open fun shouldServeCachedRange(
+        id: K,
+        plan: StreamPlan.Upstream,
+        range: CloudStreamSecurity.RangeHeaderValidation,
+    ): Boolean = true
+
+    /** Length decision for a cached or live-caching stream whose headers are already known. */
+    protected open fun lengthOfLive(
+        id: K,
+        plan: StreamPlan.Upstream,
+        headers: LiveStreamHeaders,
+        peekSource: () -> BufferedSource,
+    ): StreamLength = headers.streamLength
+
     /** Called when the stream of [plan] is given up after its bytes up to [position] were written. */
     protected open fun onGivenUp(plan: StreamPlan.Upstream, position: Long) {}
 
@@ -359,7 +397,9 @@ abstract class CloudStreamProxy<K : Any>(
                             }
                             is StreamPlan.Local -> serveLocal(call, plan)
                             is StreamPlan.Upstream -> try {
-                                serveUpstream(call, id, plan)
+                                if (!tryServeWithCache(call, id, range, plan)) {
+                                    serveUpstream(call, id, plan)
+                                }
                             } finally {
                                 onStreamFinished(id, plan)
                             }
@@ -402,6 +442,279 @@ abstract class CloudStreamProxy<K : Any>(
         }
     }
 
+    /**
+     * Attempts to serve [plan] through [CloudStreamCache]:
+     * 1. From an already completed cached file (including arbitrary Range seeks offline).
+     * 2. By joining an in-flight [LiveStreamCacheDownload] (e.g. a track currently being pre-cached,
+     *    or a post-header reopen after an M4A/OGG container probe).
+     * 3. By starting a new cache-through [LiveStreamCacheDownload] when opening a track from byte 0.
+     *
+     * Returns true if the request was answered (including HTTP error responses), or false to fall
+     * back to direct uncached [serveUpstream].
+     */
+    private suspend fun tryServeWithCache(
+        call: ApplicationCall,
+        id: K,
+        range: CloudStreamSecurity.RangeHeaderValidation,
+        plan: StreamPlan.Upstream,
+    ): Boolean {
+        val cache = streamCacheProvider?.invoke()?.takeIf { it.isEnabled() } ?: return false
+        val sourceUri = canonicalSourceUri(id) ?: return false
+        val variant = cacheVariantOf(plan) ?: return false
+        if (!shouldServeCachedRange(id, plan, range)) return false
+
+        val cached = cache.getCachedFile(sourceUri, requiredVariant = variant)
+        if (cached != null) {
+            return serveFromCachedFile(call, id, range, plan, cached)
+        }
+
+        val isFullFromStart =
+            range.startInclusive in setOf(null, 0L) && range.endInclusive == null && !range.isSuffixRange
+        val existingInFlight = cache.findInFlight(sourceUri, variant)
+        val liveDownload = when {
+            existingInFlight != null -> {
+                val startOffset = range.startInclusive ?: 0L
+                val canJoin = !range.isSuffixRange &&
+                    (isFullFromStart || startOffset <= existingInFlight.bytesDownloaded + MAX_INFLIGHT_JOIN_AHEAD_BYTES)
+                if (canJoin) existingInFlight else return false
+            }
+            isFullFromStart -> {
+                cache.getOrStartLiveDownload(
+                    canonicalSourceUri = sourceUri,
+                    variant = variant,
+                    url = plan.url,
+                    headers = upstreamHeaders(),
+                    allowedHostSuffixes = allowedHostSuffixesFor(id),
+                    client = streamingClient,
+                ) ?: return false
+            }
+            else -> return false
+        }
+
+        return serveFromLiveDownload(call, id, range, plan, liveDownload)
+    }
+
+    private suspend fun serveFromCachedFile(
+        call: ApplicationCall,
+        id: K,
+        range: CloudStreamSecurity.RangeHeaderValidation,
+        plan: StreamPlan.Upstream,
+        cached: CachedStreamFile,
+    ): Boolean {
+        val file = cached.file
+        val fileSize = file.length()
+        if (!file.isFile || fileSize <= 0L) return false
+
+        val contentType = parseAudioContentType(cached.entry.contentType)
+        val syntheticHeaders = LiveStreamHeaders(
+            statusCode = 200,
+            contentType = cached.entry.contentType,
+            acceptRanges = "bytes",
+            contentDurationSeconds = null,
+            contentLength = fileSize,
+            streamLength = StreamLength.Exact(fileSize),
+        )
+        val cachedPeekStreams = ArrayList<InputStream>(1)
+        val length = try {
+            lengthOfLive(id, plan, syntheticHeaders) {
+                FileInputStream(file).also { cachedPeekStreams += it }.source().buffer()
+            }
+        } finally {
+            cachedPeekStreams.forEach(::closeQuietly)
+        }
+        return when (length) {
+            is StreamLength.Estimated -> {
+                FileInputStream(file).use { raw ->
+                    val input = length.open(raw)
+                    call.respondStream(length, contentType, length.contentRange) {
+                        writeZeros(length.bytes - writeSong(id, plan, length, input))
+                    }
+                }
+                true
+            }
+            is StreamLength.Exact, StreamLength.Unknown -> {
+                val slice = resolveByteRange(range, fileSize)
+                if (slice == null) {
+                    call.response.header("Content-Range", "bytes */$fileSize")
+                    call.respond(RANGE_NOT_SATISFIABLE, "Range not satisfiable")
+                    return true
+                }
+                FileInputStream(file).use { raw ->
+                    if (slice.start > 0L) raw.channel.position(slice.start)
+                    call.respondStream(
+                        length = StreamLength.Exact(slice.length),
+                        contentType = contentType,
+                        contentRange = slice.contentRange,
+                        status = slice.status,
+                    ) {
+                        copyFrom(raw, limit = slice.length).failure?.let { throw it }
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    private suspend fun serveFromLiveDownload(
+        call: ApplicationCall,
+        id: K,
+        range: CloudStreamSecurity.RangeHeaderValidation,
+        plan: StreamPlan.Upstream,
+        live: LiveStreamCacheDownload,
+    ): Boolean {
+        val headers = when (val start = live.awaitHeaders()) {
+            is LiveStreamStart.Ready -> start.headers
+            is LiveStreamStart.UpstreamHttpError -> {
+                call.respond(
+                    CloudStreamSecurity.mapUpstreamStatusToProxyStatus(start.code),
+                    "Upstream stream request failed"
+                )
+                return true
+            }
+            is LiveStreamStart.UnsupportedMediaType -> {
+                call.respond(HttpStatusCode.UnsupportedMediaType, "Unsupported stream content type")
+                return true
+            }
+            LiveStreamStart.PayloadTooLarge -> {
+                call.respond(HttpStatusCode.PayloadTooLarge, "Stream content too large")
+                return true
+            }
+            LiveStreamStart.NotCacheable -> return false
+            is LiveStreamStart.UnsafeStream -> throw start.cause
+            is LiveStreamStart.Failed -> throw start.cause
+        }
+
+        val contentType = parseAudioContentType(headers.contentType)
+        val livePeekStreams = ArrayList<InputStream>(1)
+        val peekCancelHandle = currentCoroutineContext().job.invokeOnCompletion {
+            synchronized(livePeekStreams) { livePeekStreams.forEach(::closeQuietly) }
+        }
+        val length = try {
+            lengthOfLive(id, plan, headers) {
+                val stream = live.openInputStream(0L)
+                synchronized(livePeekStreams) { livePeekStreams += stream }
+                stream.source().buffer()
+            }
+        } finally {
+            peekCancelHandle.dispose()
+            synchronized(livePeekStreams) {
+                livePeekStreams.forEach(::closeQuietly)
+                livePeekStreams.clear()
+            }
+        }
+        val isFullFromStart =
+            range.startInclusive in setOf(null, 0L) && range.endInclusive == null && !range.isSuffixRange
+
+        return when (length) {
+            is StreamLength.Estimated -> {
+                val raw = live.openInputStream(0L)
+                val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { closeQuietly(raw) }
+                try {
+                    val input = length.open(raw)
+                    call.respondStream(length, contentType, length.contentRange) {
+                        writeZeros(length.bytes - writeSong(id, plan, length, input))
+                    }
+                } finally {
+                    cancelHandle.dispose()
+                    closeQuietly(raw)
+                }
+                true
+            }
+            is StreamLength.Exact -> {
+                val totalLength = headers.contentLength ?: length.bytes
+                if (totalLength > CloudStreamSecurity.MAX_STREAM_CONTENT_LENGTH_BYTES) {
+                    call.respond(HttpStatusCode.PayloadTooLarge, "Stream content too large")
+                    return true
+                }
+                val slice = resolveByteRange(range, totalLength)
+                if (slice == null) {
+                    call.response.header("Content-Range", "bytes */$totalLength")
+                    call.respond(RANGE_NOT_SATISFIABLE, "Range not satisfiable")
+                    return true
+                }
+                val raw = live.openInputStream(slice.start)
+                val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { closeQuietly(raw) }
+                try {
+                    call.respondStream(
+                        length = StreamLength.Exact(slice.length),
+                        contentType = contentType,
+                        contentRange = slice.contentRange,
+                        status = slice.status,
+                    ) {
+                        copyFrom(raw, limit = slice.length).failure?.let { throw it }
+                    }
+                } finally {
+                    cancelHandle.dispose()
+                    closeQuietly(raw)
+                }
+                true
+            }
+            StreamLength.Unknown -> {
+                if (!isFullFromStart) return false
+                val raw = live.openInputStream(0L)
+                val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { closeQuietly(raw) }
+                try {
+                    call.respondStream(StreamLength.Unknown, contentType, contentRange = null, status = 200) {
+                        copyFrom(raw).failure?.let { throw it }
+                    }
+                } finally {
+                    cancelHandle.dispose()
+                    closeQuietly(raw)
+                }
+                true
+            }
+        }
+    }
+
+    private fun closeQuietly(stream: InputStream) {
+        try {
+            stream.close()
+        } catch (_: Exception) {
+            // Best-effort stream teardown on disconnect or completion.
+        }
+    }
+
+    private data class ByteRangeSlice(
+        val start: Long,
+        val length: Long,
+        val contentRange: String?,
+        val status: Int,
+    )
+
+    private fun resolveByteRange(
+        range: CloudStreamSecurity.RangeHeaderValidation,
+        totalLength: Long,
+    ): ByteRangeSlice? {
+        if (range.normalizedHeader == null) {
+            return ByteRangeSlice(start = 0L, length = totalLength, contentRange = null, status = 200)
+        }
+        val start: Long
+        val end: Long
+        if (range.isSuffixRange) {
+            val suffix = range.endInclusive ?: return null
+            if (suffix <= 0L || totalLength <= 0L) return null
+            start = (totalLength - suffix).coerceAtLeast(0L)
+            end = totalLength - 1L
+        } else {
+            start = range.startInclusive ?: 0L
+            if (start < 0L || start >= totalLength) return null
+            end = minOf(range.endInclusive ?: (totalLength - 1L), totalLength - 1L)
+            if (end < start) return null
+        }
+        return ByteRangeSlice(
+            start = start,
+            length = end - start + 1L,
+            contentRange = "bytes $start-$end/$totalLength",
+            status = 206,
+        )
+    }
+
+    private fun parseAudioContentType(upstreamType: String?): ContentType = upstreamType
+        ?.substringBefore(';')
+        ?.trim()
+        ?.let { raw -> runCatching { ContentType.parse(raw) }.getOrNull() }
+        ?: ContentType.Audio.Any
+
     private suspend fun serveUpstream(call: ApplicationCall, id: K, plan: StreamPlan.Upstream) =
         requestUpstream(id, plan) { upstream ->
             val upstreamType = upstream.header("Content-Type")
@@ -416,11 +729,7 @@ abstract class CloudStreamProxy<K : Any>(
                 call.respond(HttpStatusCode.UnsupportedMediaType, "Unsupported stream content type")
                 return@requestUpstream
             }
-            val contentType = upstreamType
-                ?.substringBefore(';')
-                ?.trim()
-                ?.let { raw -> runCatching { ContentType.parse(raw) }.getOrNull() }
-                ?: ContentType.Audio.Any
+            val contentType = parseAudioContentType(upstreamType)
 
             when (val length = lengthOf(id, plan, upstream)) {
                 is StreamLength.Estimated -> {
@@ -486,8 +795,12 @@ abstract class CloudStreamProxy<K : Any>(
     }
 
     /** The body of [upstream] from the first byte that belongs to the answer. */
-    private fun StreamLength.Estimated.open(upstream: Response): InputStream {
-        val input = transform(upstream.body.byteStream())
+    private fun StreamLength.Estimated.open(upstream: Response): InputStream =
+        open(upstream.body.byteStream())
+
+    /** [source] after [StreamLength.Estimated.transform] and after dropping its first [StreamLength.Estimated.skipBytes]. */
+    private fun StreamLength.Estimated.open(source: InputStream): InputStream {
+        val input = transform(source)
         val buffer = ByteArray(COPY_BUFFER_BYTES)
         var remaining = skipBytes
         while (remaining > 0) {

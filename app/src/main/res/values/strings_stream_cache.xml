@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="stream_cache_section_title">Streaming cache</string>
+    <string name="stream_cache_enable_title">Cache streamed songs</string>
+    <string name="stream_cache_enable_subtitle">Keep streamed server songs on disk and pre-cache upcoming tracks to prevent dropouts when signal is lost.</string>
+    <string name="stream_cache_precache_ahead_title">Pre-cache ahead</string>
+    <string name="stream_cache_precache_ahead_desc">How many upcoming songs in the queue to cache in advance while streaming.</string>
+    <string name="stream_cache_precache_ahead_current_only">Current song only</string>
+    <plurals name="stream_cache_precache_ahead_songs">
+        <item quantity="one">%1$d song ahead</item>
+        <item quantity="other">%1$d songs ahead</item>
+    </plurals>
+    <string name="stream_cache_max_size_title">Maximum cache size</string>
+    <string name="stream_cache_max_size_desc">Oldest cached songs are removed automatically when full. Permanent downloads are never touched.</string>
+    <string name="stream_cache_wifi_only_title">Pre-cache on Wi-Fi only</string>
+    <string name="stream_cache_wifi_only_subtitle">Only download upcoming songs ahead on unmetered networks. Cached songs and the current song still work anywhere.</string>
+    <string name="stream_cache_clear_title">Clear streaming cache</string>
+    <string name="stream_cache_clear_empty">No songs cached</string>
+    <plurals name="stream_cache_clear_usage">
+        <item quantity="one">%1$s used · %2$d song cached</item>
+        <item quantity="other">%1$s used · %2$d songs cached</item>
+    </plurals>
+    <string name="stream_cache_clear_confirm_title">Clear streaming cache?</string>
+    <string name="stream_cache_clear_confirm_body">Removes all temporarily cached streams. Your offline downloads will not be affected.</string>
+    <string name="stream_cache_clear_confirm_action">Clear</string>
+    <string name="stream_cache_cleared_toast">Streaming cache cleared</string>
+</resources>

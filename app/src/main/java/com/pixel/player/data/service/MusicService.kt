@@ -107,6 +107,8 @@ import com.pixel.player.data.service.player.isCanonicalCloudPlaybackUri
 import com.pixel.player.data.service.player.selectCanonicalCloudPlaybackUri
 import com.pixel.player.data.stream.CloudAccountCleanup
 import com.pixel.player.data.stream.CloudAccountRef
+import com.pixel.player.data.stream.cache.CloudStreamCache
+import com.pixel.player.data.stream.cache.StreamCacheCoordinator
 import com.pixel.player.data.worker.SongIdMoves
 import com.pixel.player.data.worker.withMediaId
 import com.pixel.player.data.worker.withNewId
@@ -273,6 +275,10 @@ class MusicService : MediaLibraryService() {
     lateinit var radioLibraryStoreProvider: dagger.Lazy<RadioLibraryStore>
     @Inject
     lateinit var cloudOfflineRepositoryProvider: dagger.Lazy<CloudOfflineRepository>
+    @Inject
+    lateinit var cloudStreamCacheProvider: dagger.Lazy<CloudStreamCache>
+    @Inject
+    lateinit var streamCacheCoordinator: StreamCacheCoordinator
     @Inject
     lateinit var cloudAccountCleanup: CloudAccountCleanup
     @Inject
@@ -714,6 +720,7 @@ class MusicService : MediaLibraryService() {
         lyricsWidgetUpdater.attach()
         playerWidgets.attach()
         keepPlayingController.attach(engine, serviceScope)
+        streamCacheCoordinator.attach(engine, serviceScope)
         abLoopController.attach(
             onRestartInterrupted = {
                 reportNavidromePlayingChange(mediaSession?.player ?: engine.masterPlayer, isPlaying = false)
@@ -771,6 +778,7 @@ class MusicService : MediaLibraryService() {
             userPreferencesRepository.circularQueuePlaybackFlow.collect { enabled ->
                 circularQueuePlayback = enabled
                 engine.circularQueuePlayback = enabled
+                streamCacheCoordinator.schedulePrefetch(debounceMs = 0L)
                 mediaSession?.let { refreshMediaSessionUi(it) }
             }
         }
@@ -1674,6 +1682,7 @@ class MusicService : MediaLibraryService() {
             runDestroyStep("remove sleep timer notification") { sleepTimerNotifier.release() }
             runDestroyStep("release lyrics widget updater") { lyricsWidgetUpdater.release() }
             runDestroyStep("detach Keep playing") { keepPlayingController.detach() }
+            runDestroyStep("detach stream cache coordinator") { streamCacheCoordinator.detach() }
             runDestroyStep("detach long audio resume") { longAudioResumeController.detach() }
             runDestroyStep("detach chapters") { chapterController.detach() }
             runDestroyStep("detach A-B loop") { abLoopController.detach() }
@@ -1989,12 +1998,13 @@ class MusicService : MediaLibraryService() {
             queue.shuffleModeEnabled
         )
         val cloudUris = candidates.filter(OfflineCandidate::isCloudSong).map(OfflineCandidate::uri)
-        val downloaded = if (cloudUris.isEmpty()) {
+        val availableOffline = if (cloudUris.isEmpty()) {
             emptySet()
         } else {
-            cloudOfflineRepositoryProvider.get().downloadedAmong(cloudUris)
+            cloudOfflineRepositoryProvider.get().downloadedAmong(cloudUris) +
+                cloudStreamCacheProvider.get().cachedAmong(cloudUris)
         }
-        val next = candidates.firstOrNull { !it.isCloudSong || it.uri in downloaded }
+        val next = candidates.firstOrNull { !it.isCloudSong || it.uri in availableOffline }
 
         // Something else may have been started, or the queue changed, while the downloads were read.
         val player = mediaSession?.player ?: engine.masterPlayer

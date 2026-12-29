@@ -4,22 +4,31 @@ import androidx.media3.common.MediaItem
 import com.pixel.player.data.offline.CloudOfflineRepository
 import com.pixel.player.data.service.player.isCanonicalCloudPlaybackUri
 import com.pixel.player.data.service.player.selectCanonicalCloudPlaybackUri
+import com.pixel.player.data.stream.cache.CloudStreamCache
 import com.pixel.player.utils.MediaItemBuilder
 import javax.inject.Inject
 import javax.inject.Singleton
 
 /** Finds the file on this device that a queue item plays from. */
 @Singleton
-class PlaybackFileResolver @Inject constructor(
+class PlaybackFileResolver internal constructor(
     private val offlineRepository: dagger.Lazy<CloudOfflineRepository>,
+    private val streamCacheProvider: (() -> CloudStreamCache?)? = null,
 ) {
+    @Inject
+    constructor(
+        offlineRepository: dagger.Lazy<CloudOfflineRepository>,
+        streamCache: dagger.Lazy<CloudStreamCache>,
+    ) : this(offlineRepository, streamCache::get)
+
     /**
      * Path of that file, or null for a stream. The path a server song carries names a file on the
-     * server, so for those only a finished download counts.
+     * server, so for those only a finished download or cached stream counts.
      */
     suspend fun pathOf(mediaItem: MediaItem): String? {
         val cloudUri = mediaItem.cloudUri() ?: return mediaItem.filePath()
         return offlineRepository.get().resolveLocalUri(cloudUri)?.path
+            ?: streamCacheProvider?.invoke()?.resolveCachedPath(cloudUri)
     }
 }
 

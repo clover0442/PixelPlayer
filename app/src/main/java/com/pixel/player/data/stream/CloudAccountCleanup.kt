@@ -4,6 +4,7 @@ import com.pixel.player.data.model.without
 import com.pixel.player.data.navidrome.NavidromeSongUri
 import com.pixel.player.data.offline.CloudOfflineRepository
 import com.pixel.player.data.preferences.UserPreferencesRepository
+import com.pixel.player.data.stream.cache.CloudStreamCache
 import dagger.Lazy
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -33,15 +34,23 @@ sealed interface CloudAccountRef {
 }
 
 /**
- * Clears what a server account leaves behind outside its own tables: downloads, waiting downloads
- * and queue entries. Called by the account's repository once the account's songs are out of the
- * library, while it still holds back a new sign-in, whose songs may have the same URIs.
+ * Clears what a server account leaves behind outside its own tables: downloads, waiting downloads,
+ * cached streams, and queue entries. Called by the account's repository once the account's songs
+ * are out of the library, while it still holds back a new sign-in, whose songs may have the same URIs.
  */
 @Singleton
-class CloudAccountCleanup @Inject constructor(
+class CloudAccountCleanup internal constructor(
     private val offlineRepository: Lazy<CloudOfflineRepository>,
-    private val userPreferencesRepository: UserPreferencesRepository
+    private val userPreferencesRepository: UserPreferencesRepository,
+    private val streamCacheProvider: (() -> CloudStreamCache?)? = null,
 ) {
+    @Inject
+    constructor(
+        offlineRepository: Lazy<CloudOfflineRepository>,
+        userPreferencesRepository: UserPreferencesRepository,
+        streamCache: Lazy<CloudStreamCache>,
+    ) : this(offlineRepository, userPreferencesRepository, streamCache::get)
+
     private val _removals = MutableSharedFlow<Unit>()
 
     /** Songs of a server account left the library; for the mixes, which hold songs in memory. */
@@ -55,8 +64,8 @@ class CloudAccountCleanup @Inject constructor(
     var playingQueueCleaner: (suspend (CloudAccountRef) -> Unit)? = null
 
     /**
-     * Deletes the downloads and queue entries of the removed [account]. When it returns, nothing
-     * that is still running can touch the songs of a new sign-in to the same account.
+     * Deletes the downloads, cached streams, and queue entries of the removed [account]. When it
+     * returns, nothing that is still running can touch the songs of a new sign-in to the same account.
      *
      * Every step runs even if another one fails; the first failure is thrown afterwards. The
      * caller must then keep the account's removal open, and running this again finishes it.
@@ -70,7 +79,8 @@ class CloudAccountCleanup @Inject constructor(
             },
             // Again, for a playback service that started meanwhile and read the saved queue before.
             failureOf("restored queue") { playingQueueCleaner?.invoke(account) },
-            failureOf("downloads") { offlineRepository.get().removeAll(account::owns) }
+            failureOf("downloads") { offlineRepository.get().removeAll(account::owns) },
+            failureOf("stream cache") { streamCacheProvider?.invoke()?.removeAll(account::owns) }
         )
         failures.firstOrNull()?.let { throw it }
     }

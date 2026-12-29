@@ -3,6 +3,8 @@ package com.pixel.player.data.jellyfin
 import android.net.Uri
 import com.pixel.player.data.stream.CloudStreamProxy
 import com.pixel.player.data.stream.CloudStreamSecurity
+import com.pixel.player.data.stream.cache.CloudStreamCache
+import com.pixel.player.data.stream.cache.StreamCacheStore
 import kotlinx.coroutines.CancellationException
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -11,10 +13,18 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
-class JellyfinStreamProxy @Inject constructor(
+class JellyfinStreamProxy internal constructor(
     private val repository: dagger.Lazy<JellyfinRepository>,
-    okHttpClient: OkHttpClient
-) : CloudStreamProxy<String>(okHttpClient) {
+    okHttpClient: OkHttpClient,
+    streamCacheProvider: (() -> CloudStreamCache?)? = null,
+) : CloudStreamProxy<String>(okHttpClient, streamCacheProvider) {
+
+    @Inject
+    constructor(
+        repository: dagger.Lazy<JellyfinRepository>,
+        okHttpClient: OkHttpClient,
+        streamCache: dagger.Lazy<CloudStreamCache>,
+    ) : this(repository, okHttpClient, streamCache::get)
 
     override val allowedHostSuffixes: Set<String>
         get() = repository.get().serverUrl?.toHttpUrlOrNull()?.host?.let { setOf(it) } ?: emptySet()
@@ -35,6 +45,10 @@ class JellyfinStreamProxy @Inject constructor(
         CloudStreamSecurity.validateJellyfinItemId(id)
 
     override fun formatIdForUrl(id: String): String = id
+
+    override fun canonicalSourceUri(id: String): String = "jellyfin://$id"
+
+    override fun cacheVariantOf(plan: StreamPlan.Upstream): String = StreamCacheStore.VARIANT_ORIGINAL
 
     /**
      * Builds the URL for every request: that takes no server call, and a cached one would still

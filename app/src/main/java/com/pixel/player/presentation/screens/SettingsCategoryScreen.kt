@@ -2,6 +2,7 @@ package com.pixel.player.presentation.screens
 
 import com.pixel.player.presentation.equalizer.SurroundDownmixSettings
 import com.pixel.player.presentation.resume.LongAudioResumeSettings
+import com.pixel.player.presentation.streaming.StreamCacheSettings
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Tune
 import com.pixel.player.presentation.components.CollapsibleTopBarScreen
@@ -963,6 +964,10 @@ fun SettingsCategoryScreen(
                                         highlightKey,
                                     ),
                                 )
+                            }
+
+                            SettingsSubsection(title = stringResource(R.string.stream_cache_section_title)) {
+                                StreamCacheSettings(highlightKey)
                             }
 
                             SettingsSubsection(title = stringResource(R.string.long_audio_resume_title)) {

@@ -83,6 +83,7 @@ import javax.inject.Singleton
 import kotlin.coroutines.resume
 
 import com.pixel.player.data.navidrome.NavidromeStreamProxy
+import com.pixel.player.data.stream.cache.CloudStreamCache
 
 data class ActiveDecoderInfo(
     val name: String,
@@ -528,7 +529,7 @@ internal class PlaybackErrorRecoveryState {
  */
 @OptIn(UnstableApi::class)
 @Singleton
-class DualPlayerEngine @Inject constructor(
+class DualPlayerEngine internal constructor(
     @param:ApplicationContext private val context: Context,
     private val navidromeStreamProxyProvider: dagger.Lazy<NavidromeStreamProxy>,
     private val jellyfinStreamProxyProvider: dagger.Lazy<com.pixel.player.data.jellyfin.JellyfinStreamProxy>,
@@ -536,7 +537,29 @@ class DualPlayerEngine @Inject constructor(
     private val equalizerManager: EqualizerManager,
     private val okHttpClientProvider: dagger.Lazy<OkHttpClient>,
     private val surroundDownmix: SurroundDownmixPreferences,
+    private val cloudStreamCacheProvider: (() -> CloudStreamCache?)? = null,
 ) {
+    @Inject
+    constructor(
+        @ApplicationContext context: Context,
+        navidromeStreamProxyProvider: dagger.Lazy<NavidromeStreamProxy>,
+        jellyfinStreamProxyProvider: dagger.Lazy<com.pixel.player.data.jellyfin.JellyfinStreamProxy>,
+        cloudOfflineRepositoryProvider: dagger.Lazy<CloudOfflineRepository>,
+        cloudStreamCacheProvider: dagger.Lazy<CloudStreamCache>,
+        equalizerManager: EqualizerManager,
+        okHttpClientProvider: dagger.Lazy<OkHttpClient>,
+        surroundDownmix: SurroundDownmixPreferences,
+    ) : this(
+        context = context,
+        navidromeStreamProxyProvider = navidromeStreamProxyProvider,
+        jellyfinStreamProxyProvider = jellyfinStreamProxyProvider,
+        cloudOfflineRepositoryProvider = cloudOfflineRepositoryProvider,
+        equalizerManager = equalizerManager,
+        okHttpClientProvider = okHttpClientProvider,
+        surroundDownmix = surroundDownmix,
+        cloudStreamCacheProvider = cloudStreamCacheProvider::get,
+    )
+
     @Volatile
     private var navidromeProxyCreated = false
 
@@ -557,6 +580,9 @@ class DualPlayerEngine @Inject constructor(
 
     private val cloudOfflineRepository: CloudOfflineRepository
         get() = cloudOfflineRepositoryProvider.get()
+
+    private val cloudStreamCache: CloudStreamCache?
+        get() = cloudStreamCacheProvider?.invoke()
     private companion object {
         // A local file reaches READY in ~100ms with a working output path, so 1.5s of
         // "playWhenReady but not playing" already means the offload stream never started.
@@ -1948,15 +1974,27 @@ class DualPlayerEngine @Inject constructor(
         }
     }
 
-    /** The download of a cloud song, or null to stream it. Runs on ExoPlayer's loading thread. */
-    private fun findDownloadedCopy(uri: Uri): Uri? = try {
-        runBlocking { cloudOfflineRepository.resolveLocalUri(uri.toString()) }
-    } catch (_: InterruptedException) {
-        // The load was cancelled, for example by a seek; the next one asks again.
-        throw InterruptedIOException()
-    } catch (e: Exception) {
-        Timber.tag("DualPlayerEngine").w(e, "Offline copy lookup failed")
-        null
+    /** The download or cached copy of a cloud song, or null to stream it. Runs on ExoPlayer's loading thread. */
+    private fun findDownloadedCopy(uri: Uri): Uri? {
+        val uriString = uri.toString()
+        val downloaded = try {
+            runBlocking { cloudOfflineRepository.resolveLocalUri(uriString) }
+        } catch (_: InterruptedException) {
+            // The load was cancelled, for example by a seek; the next one asks again.
+            throw InterruptedIOException()
+        } catch (e: Exception) {
+            Timber.tag("DualPlayerEngine").w(e, "Offline copy lookup failed")
+            null
+        }
+        if (downloaded != null) return downloaded
+        return try {
+            runBlocking { cloudStreamCache?.resolveCachedUri(uriString) }
+        } catch (_: InterruptedException) {
+            throw InterruptedIOException()
+        } catch (e: Exception) {
+            Timber.tag("DualPlayerEngine").w(e, "Stream cache lookup failed")
+            null
+        }
     }
 
     /**
@@ -2272,13 +2310,24 @@ class DualPlayerEngine @Inject constructor(
     }
 
     suspend fun resolveCloudUri(uri: Uri): Uri = withContext(Dispatchers.IO) {
+        val uriString = uri.toString()
         val downloaded = try {
-            cloudOfflineRepository.resolveLocalUri(uri.toString())
+            cloudOfflineRepository.resolveLocalUri(uriString)
         } catch (error: Exception) {
             Timber.tag("DualPlayerEngine").w(error, "Offline copy lookup failed")
             null
         }
-        downloaded ?: resolveCloudStream(uri) ?: uri
+        val cached = if (downloaded == null) {
+            try {
+                cloudStreamCache?.resolveCachedUri(uriString)
+            } catch (error: Exception) {
+                Timber.tag("DualPlayerEngine").w(error, "Stream cache lookup failed")
+                null
+            }
+        } else {
+            null
+        }
+        downloaded ?: cached ?: resolveCloudStream(uri) ?: uri
     }
 
     private suspend fun resolveCloudStream(uri: Uri): Uri? = when (uri.scheme) {
